@@ -1,0 +1,339 @@
+// Getting things from the server: one request at a time, checked and retried.
+//
+// Everything is received as binary. Reading the headers as text and then switching to
+// binary loses bytes: the endpoint has already buffered part of the body as text.
+// So the first block (kFirstBlock bytes) holds the headers and the start of the body,
+// and the rest is read in steps of kStep bytes, straight into place. Each step has its own
+// time limit, so a slow network gets there, and one that has stopped is noticed. newtonapp.php pads short answers,
+// so there is always a whole first block.
+//
+// Disconnecting takes a few seconds. It is asynchronous, and the next request doesn't
+// wait for it: each request has an endpoint of its own. Only requests with a slot keep
+// share one: it stays connected (net.kept) for the next of them, which saves connecting
+// again and never sends the Newton more than it asked for.
+
+DefConst('kFirstBlock, 1024);
+DefConst('kStep, 4096);
+DefConst('kTries, 3);
+DefConst('kEndOfHeaders, "\u000D000A000D000A\u");
+
+DefConst('kPutAwayFunc, func()
+	begin
+	try :Unbind(nil) onexception |evt.ex| do nil;
+	try :Dispose() onexception |evt.ex| do nil;
+	net:PutAwayDone();
+	end);
+
+// What a request (Get makes the frame, with net and its parent the kNetProto) can do
+DefConst('kRequestProto, {
+	Go: func()
+		begin
+		if dropped or current <> self then return nil;
+		self.tries := tries + 1;
+		self.body := nil;
+		self.status := nil;
+		self.whole := nil;
+		self.reused := nil;
+		if callback.keep and net.kept then begin
+			self.ep := net.kept;
+			net.kept := nil;
+			ep._parent := self;
+			ep.request := self;
+			self.reused := true;
+			return :Ask();
+		end;
+		self.ep := {_proto: protoBasicEndpoint, _parent: self, request: self, encoding: kMacRomanEncoding,
+			PutAway: kPutAwayFunc,
+			ExceptionHandler: func(e) true};
+		net.open := net.open + 1;
+		try begin
+			ep:Instantiate(ep, [
+				{label: "inet", type: 'service, opCode: opSetRequired, result: nil},
+				{label: "ilid", type: 'option, opCode: opSetRequired, result: nil, form: 'template,
+					data: {arglist: [link], typelist: ['struct, 'ulong]}},
+				{label: "itsv", type: 'option, opCode: opSetRequired, result: nil, form: 'template,
+					data: {arglist: [1], typelist: ['struct, 'ulong]}}]);
+			ep:Bind(nil, nil);
+			ep:Connect([
+				{label: "itrs", type: 'option, opCode: opSetRequired, result: nil, form: 'template,
+					data: {arglist: [address, kPort], typelist: ['struct, ['array, 'byte, 4], 'short]}}],
+				{async: true, reqTimeout: if callback.keep then 12000 else 30000, completionScript: func(e, options, err)
+					if err then e.request:FailedOn(e) else e.request:Ask()});
+		end
+		onexception |evt.ex| do :Failed(nil);
+		end,
+
+	// an endpoint that was given up may still report errors: they aren't about the new one
+	FailedOn: func(e) if ep = e then :Failed(nil),
+	Failed: func(err) if not whole then AddDeferredSend(self, 'GiveUp, [tries]),
+	GiveUp: func(try1) if try1 = tries and not whole then net:Ended(self, nil),
+
+	Ask: func()
+		begin
+		self.asked := Ticks();
+		self.first := MakeBinary(kFirstBlock + 1, 'binary);		// a zero byte ends it, see Headers
+		try begin
+			:Receive(first, 0, kFirstBlock, 'Headers);
+			ep:Output("GET " & path && (if callback.keep then "HTTP/1.1" else "HTTP/1.0") & "\u000D000A\uHost: " & kHost & "\u000D000A\uUser-Agent: NewtCasts/1.0" & kEndOfHeaders,
+				nil, {async: true, reqTimeout: 20000, completionScript: func(e, options, err) if err then e.request:FailedOn(e)});
+		end
+		onexception |evt.ex| do :Failed(nil);
+		end,
+
+	Receive: func(where, offset, count, next)
+		ep:SetInputSpec({
+			form: 'binary,
+			target: {data: where, offset: offset},
+			termination: {byteCount: count},
+			reqTimeout: if next = 'Headers and not callback.keep then 20000 else 8000,
+			next: next,
+			inputScript: func(e, data, terminator, options)
+				begin
+				// no pause between two reads: data that arrives without an input spec is lost
+				local r := e.request;
+				if r.ep <> e then return nil;
+				if next = 'Headers then r:Headers() else r:Step(offset - r.at + count);
+				end,
+			completionScript: func(e, options, err) if err then e.request:FailedOn(e)}),
+
+	Headers: func()
+		begin
+		if not ep then return nil;
+		local text := ExtractCString(first, 0);
+		local gap := StrPos(text, kEndOfHeaders, 0);
+		local sizeAt := StrPos(text, "Content-Length:", 0);
+		if not gap or StrLen(text) < 12 then return :Failed(nil);
+		self.status := StringToNumber(SubStr(text, 9, 3));
+		// an error page of the web server itself: only its status matters
+		if status and status >= 400 and (not sizeAt or sizeAt > gap) then begin
+			self.status := Floor(status);
+			self.whole := true;
+			ep:SetInputSpec(nil);
+			return AddDeferredSend(net, 'Ended, [self, status]);
+		end;
+		if not sizeAt or sizeAt > gap then return :Failed(nil);
+		local closing := StrPos(text, "Connection: close", 0);
+		self.alive := status and status = 200 and not (closing and closing < gap);
+		sizeAt := sizeAt + 15;
+		self.size := StringToNumber(SubStr(text, sizeAt, StrPos(text, "\u000D\u", sizeAt) - sizeAt));
+		if not status or not size then return :Failed(nil);
+		self.status := Floor(status);
+		self.size := Floor(size);
+		local start := gap + 4;
+		local have := Min(kFirstBlock - start, size);
+		try begin
+			// with a slot into, the answer goes there, from the byte at
+			self.at := 0;
+			if status = 200 and callback.into and callback.at + size <= Length(callback.into) then begin
+				self.body := callback.into;
+				self.at := callback.at;
+			end
+			else self.body := MakeBinary(size, 'samples);
+			StuffByte(body, at + size - 1, 0);
+			BinaryMunger(body, at, have, first, start, have);
+			self.first := nil;
+			self.began := Ticks();
+			self.begunAt := have;
+			:Step(have);
+		end
+		onexception |evt.ex| do :Failed(nil);
+		end,
+
+	// got: how much of the body is there
+	Step: func(got)
+		begin
+		if got >= size then begin
+			self.whole := true;
+			ep:SetInputSpec(nil);
+			AddDeferredSend(self, 'Complete, nil);
+		end
+		else begin
+			:Receive(body, at + got, Min(kStep, size - got), 'Step);
+			if callback.Progress and not dropped then
+				AddDeferredSend(callback, 'Progress, [got, size, (got - begunAt) * 60 div Max(1, Ticks() - began)]);
+		end;
+		end,
+
+	// When a connection breaks, the endpoint may still say the read ended normally. Every
+	// answer ends with a line feed, and data arrives in order: if that is there, all is.
+	Complete: func()
+		if ExtractByte(body, at + size - 1) = 10 then net:Ended(self, status)
+		else begin self.whole := nil; :Failed(nil); end,
+});
+
+DefConst('kNetProto, {
+	link: nil, linking: nil, address: nil, current: nil, waiting: nil, open: 0, leaving: nil, releasing: nil, kept: nil,
+	failures: 0,			// requests in a row without an answer
+	stale: nil,				// the link seems dead: get a new one first
+	releases: 0,
+
+	// callback: {owner: whoever, Done: func(status, body)...}; status is the HTTP status,
+	// or nil when there was no answer. With a slot tries, it is tried that often. With
+	// Progress: func(got, size, speed), that hears how it goes, speed in bytes per second. body is a binary with exactly what the server sent.
+	Get: func(path, callback)
+		begin
+		if not waiting then self.waiting := [];
+		self.leaving := nil;
+		local r := {_proto: kRequestProto, _parent: self, net: self, path: path, callback: callback, tries: 0, ep: nil, body: nil,
+			dropped: nil, first: nil, size: 0, status: nil, whole: nil,
+			began: nil, begunAt: 0, at: 0, alive: nil, reused: nil, asked: 0};
+		AddArraySlot(waiting, r);
+		:Next();
+		r
+		end,
+
+	// Forget a request: its callback isn't called any more, and the next one can start.
+	// If it is running, it goes on by itself until it ends: cancelling an endpoint that
+	// is connecting or receiving can hang the Newton.
+	Drop: func(r)
+		begin
+		r.dropped := true;
+		if waiting then SetRemove(waiting, r);
+		if current = r then begin self.current := nil; :Next(); end;
+		end,
+
+	Next: func()
+		begin
+		if current or not waiting or Length(waiting) = 0 then return nil;
+		if stale then begin
+			// PutAwayDone comes back here when the last endpoint has gone
+			if link and open > 0 then return nil;
+			self.stale := nil;
+			:Release();
+		end;
+		if not link then return :Connect();
+		self.current := waiting[0];
+		ArrayRemoveCount(waiting, 0, 1);
+		AddDeferredSend(current, 'Go, nil);
+		end,
+
+	// ---- the link, and the server's address
+
+	Connect: func()
+		begin
+		if linking or releasing then return nil;		// Released goes on
+		self.linking := true;
+		InetGrabLink(nil, self, 'LinkChanged);
+		end,
+
+	LinkChanged: func(id, stat, err)
+		begin
+		if err then begin
+			self.linking := nil;
+			:FailAll();
+		end
+		else if stat.linkStatus = 'connected then begin
+			self.linking := nil;
+			self.link := id;
+			if kHostAddress then self.address := kHostAddress;
+			if address then :Next() else DNSGetAddressFromName(kHost, self, 'GotAddress);
+		end;
+		end,
+
+	GotAddress: func(results, err)
+		begin
+		if results and Length(results) > 0 and results[0].resultIPAddress then begin
+			self.address := results[0].resultIPAddress;
+			:Next();
+		end
+		else :FailAll();
+		end,
+
+	FailAll: func()
+		begin
+		local all := waiting;
+		self.waiting := [];
+		:Release();
+		foreach r in all do if not r.dropped then r.callback:Done(nil, nil);
+		end,
+
+	PutAwayDone: func()
+		begin
+		self.open := open - 1;
+		if leaving and open = 0 then :Release()
+		else if stale and open = 0 then :Next();
+		end,
+
+	// Releasing the link while an endpoint still uses it hangs the Newton
+	Release: func()
+		begin
+		if kept then begin
+			local ep := kept;
+			self.kept := nil;
+			:CloseEndpoint({ep: ep});
+		end;
+		self.leaving := open > 0;
+		if link and not leaving then begin
+			local old := link;
+			self.link := nil;
+			self.releases := releases + 1;
+			self.releasing := releases;
+			// a dead link may never report that it has gone
+			AddDelayedSend(self, 'ReleaseOver, [releases], 10000);
+			InetReleaseLink(old, self, 'Released);
+		end;
+		end,
+
+	// Asking for the link again while it is being released hangs the Newton. This comes
+	// once, when the release has begun (often still saying 'connected), so allow it a while.
+	Released: func(id, stat, err) AddDelayedSend(self, 'ReleaseOver, [releasing], 2000),
+	ReleaseOver: func(which) if which and releasing = which then begin self.releasing := nil; :Next(); end,
+
+	// After the Newton has slept, or the Wi-Fi has gone, the link looks connected but
+	// nothing gets through any more, until it is released and asked for again
+	GiveUpRenewing: func(which) if which = failures and stale then begin self.stale := nil; :Next(); end,
+	Failing: func(r)
+		begin
+		self.failures := failures + 1;
+		if link and not stale and failures mod (if r.callback.keep then 4 else 2) = 0 then begin
+			self.stale := true;
+			// if an endpoint doesn't go away, go on with the old link
+			AddDelayedSend(self, 'GiveUpRenewing, [failures], 12000);
+		end;
+		end,
+
+	Quit: func()
+		begin
+		self.waiting := [];
+		if current then :Drop(current);
+		:Release();
+		end,
+
+	CloseEndpoint: func(r)
+		begin
+		local ep := r.ep;
+		r.ep := nil;
+		if not ep then return nil;
+		try
+			ep:Disconnect(true, {async: true, completionScript: func(e, options, err) AddDeferredSend(e, 'PutAway, nil)})
+		onexception |evt.ex| do ep:PutAway();
+		end,
+
+	// The request that is running has ended, well or not
+	Ended: func(r, status)
+		begin
+		if status and r.alive and r.callback.keep and not r.dropped and current = r then begin
+			self.kept := r.ep;
+			r.ep := nil;
+		end
+		else :CloseEndpoint(r);
+		if current <> r then return nil;		// dropped
+		self.current := nil;
+		// the server may have closed a kept connection meanwhile: that doesn't count
+		if not status and r.reused and Ticks() - r.asked < 120 then begin
+			ArrayMunger(waiting, 0, 0, [r], 0, nil);
+			return :Next();
+		end;
+		if status then self.failures := 0 else :Failing(r);
+		if not status and r.tries < (if r.callback.tries then r.callback.tries else kTries) and not r.dropped then begin
+			ArrayMunger(waiting, 0, 0, [r], 0, nil);
+			AddDelayedSend(self, 'Next, nil, 1000);
+		end
+		else begin
+			local body := r.body;
+			r.body := nil;
+			if not r.dropped then r.callback:Done(status, body);
+			:Next();
+		end;
+		end,
+});

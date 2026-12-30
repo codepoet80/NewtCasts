@@ -1,0 +1,598 @@
+// NewtCasts: listen to podcasts on a MessagePad 2000 or 2100.
+//
+// The server (newtonapp.php in webOSArchive/podcast-service) finds podcasts, reads
+// their feeds and turns the sound into something the Newton can decode. This is the
+// screen: a list you can go into and back out of, and the player below it.
+
+DefConst('kSym, '|NewtCasts:codepoet80|);
+DefConst('kSoupName, "NewtCasts:codepoet80");
+DefConst('kSoupDef, {name: kSoupName, userName: "NewtCasts", ownerApp: kSym, ownerAppName: "NewtCasts",
+	userDescr: "Your podcasts, and where you stopped listening", indexes: []});
+DefConst('kBold, {family: 'espy, face: kFaceBold, size: 12});
+DefConst('kTitleFont, {family: 'espy, face: kFaceBold, size: 14});
+DefConst('kPlain, {family: 'espy, face: kFaceNormal, size: 10});
+DefConst('kRow, 36);
+DefConst('kPlayerHeight, 84);
+DefConst('kTopics, ["News", "Technology", "Retro computing", "Apple", "Science", "History", "Music", "Comedy", "Stories", "Books"]);
+
+SetPartFrameSlot('icon, IconFromText([
+	".........##########.........",
+	".......##############.......",
+	".....#####........#####.....",
+	"....####............####....",
+	"...###....########....###...",
+	"..###...############...###..",
+	"..##...####......####...##..",
+	".###..###..........###..###.",
+	".##...##....####....##...##.",
+	".##..###...######...###..##.",
+	".##..##...###..###...##..##.",
+	".##..##...##....##...##..##.",
+	".##..##...##....##...##..##.",
+	".##..##...###..###...##..##.",
+	".##..###...######...###..##.",
+	".##...##....####....##...##.",
+	".###..###..........###..###.",
+	"..##...##.########.##...##..",
+	"..###.....########.....###..",
+	"...###....##....##....###...",
+	"....##....##....##....##....",
+	"..........##....##..........",
+	"...........##..##...........",
+	"...........##..##...........",
+	"...........######...........",
+	"............####............"]));
+
+// ---------------------------------------------------------------- the list
+
+DefConst('kListTemplate, {
+	viewClass: clView,
+	preAllocatedContext: 'list,
+	viewFlags: vVisible + vClickable + vClipping,
+	viewFormat: vfFillWhite,
+	viewBounds: {left: 0, top: 28, right: 320, bottom: 300},
+
+	viewSetupFormScript: func()
+		self.viewBounds := RelBounds(0, 28, base.wide, base.high - 28 - kPlayerHeight),
+
+	// StyledStrTruncate changes the string it is given: always give it a copy
+	RowsShown: func() (base.high - 28 - kPlayerHeight) div kRow,
+
+	viewDrawScript: func()
+		begin
+		local page := base:Page();
+		if not page then return nil;
+		local rows := page.rows, w := base.wide, y := 0;
+		if Length(rows) = 0 then
+			:DrawShape(MakeText(if page.note then page.note else "", 12, 8, w - 12, 28), {font: kBold});
+		for i := page.top to Min(Length(rows), page.top + :RowsShown() + 1) - 1 do begin
+			local r := rows[i];
+			local room := w - if r.remove then 42 else if r.action then 32 else 20;
+			if r.sub and StrLen(r.sub) > 0 then begin
+				:DrawShape(MakeText(StyledStrTruncate(Clone(r.title), room, kBold), 10, y + 2, w - 8, y + 18), {font: kBold});
+				:DrawShape(MakeText(StyledStrTruncate(Clone(r.sub), room, kPlain), 10, y + 18, w - 8, y + 32), {font: kPlain});
+			end
+			else :DrawShape(MakeText(StyledStrTruncate(Clone(r.title), room, kBold), 10, y + 9, w - 8, y + 26), {font: kBold});
+			if r.remove then		// an X, to take it off the list
+				:DrawShape([MakeLine(w - 20, y + 13, w - 11, y + 22), MakeLine(w - 11, y + 13, w - 20, y + 22)], {penSize: 2})
+			else if r.action then
+				:DrawShape([MakeLine(w - 16, y + 12, w - 10, y + 18), MakeLine(w - 10, y + 18, w - 16, y + 24)], {penSize: 2});
+			:DrawShape(MakeLine(8, y + kRow - 1, w - 8, y + kRow - 1), {penPattern: vfGray});
+			y := y + kRow;
+		end;
+		end,
+
+	viewClickScript: func(unit)
+		begin
+		local page := base:Page();
+		local box := :GlobalBox();
+		local i := page.top + (GetPoint(firstY, unit) - box.top) div kRow;
+		if i >= Length(page.rows) then return true;
+		local r := page.rows[i], y := (i - page.top) * kRow;
+		if not r.action then return true;
+		local left := if r.remove and GetPoint(firstX, unit) - box.left >= base.wide - 34 then base.wide - 34 else 0;
+		if :TrackIt(unit, y, left) then AddDeferredSend(base, if left > 0 then 'AskRemove else 'Choose, [r]);
+		true;
+		end,
+
+	Invert: func(y, left) :DrawShape(MakeRect(left, y, base.wide, y + kRow - 1), {fillPattern: vfBlack, penPattern: vfNone, transferMode: modeXor}),
+
+	// show the row under the pen, and say whether the pen was lifted on it
+	TrackIt: func(unit, y, left)
+		begin
+		local top := :GlobalBox().top + y, on := nil, now, py;
+		repeat begin
+			py := GetPoint(finalY, unit);
+			now := py >= top and py < top + kRow;
+			if now <> on then begin :DoDrawing('Invert, [y, left]); on := now; end;
+		end until StrokeDone(unit);
+		if on then :DoDrawing('Invert, [y, left]);
+		on;
+		end,
+});
+
+// ---------------------------------------------------------------- the player's part of the screen
+
+DefConst('kBarTemplate, {
+	viewClass: clView,
+	preAllocatedContext: 'bar,
+	viewFlags: vVisible + vClickable + vClipping,
+	viewFormat: vfFillWhite,
+	viewBounds: {left: 0, top: 300, right: 320, bottom: 340},
+
+	viewSetupFormScript: func()
+		self.viewBounds := RelBounds(0, base.high - kPlayerHeight, base.wide, 52),
+
+	viewIdleScript: func()
+		begin
+		// drawing takes time from the sound, so not every second
+		base.player:Watch();
+		if base.player.state = 'playing then :Dirty();
+		3000;
+		end,
+
+	viewSetupDoneScript: func() :SetupIdle(1000),
+
+	viewDrawScript: func()
+		begin
+		local p := base.player, w := base.wide;
+		:DrawShape(MakeRect(0, 0, w, 2), {fillPattern: vfBlack});
+		if not p or not p.episode then
+			return :DrawShape(MakeText("Choose an episode to play", 10, 18, w - 10, 34), {font: kPlain, justification: 'center});
+		:DrawShape(MakeText(StyledStrTruncate(Clone(p.episode.title), w - 20, kBold), 10, 5, w - 8, 21), {font: kBold});
+		local at := p:Position(), total := p.total;
+		local text := if p.message then p.message
+			else if p.state = 'paused then "Paused at" && base:Clock(at)
+			else if p.state = 'playing and p.speed then base:Clock(at) & "    (" & p:SpeedText(p.speed) & "," && Max(0, p.next + p.filled - at) && "s ahead" & (if p.lost > 0 then "," && p.lost && "lost" else "") & (if p.busy > 0 then "," && p.busy && "busy" else "") & ")"
+			else base:Clock(at);
+		:DrawShape(MakeText(StyledStrTruncate(Clone(text), w - 80, kPlain), 10, 34, w - 70, 48), {font: kPlain});
+		if total > 0 then :DrawShape(MakeText(base:Clock(total), w - 70, 34, w - 10, 48), {font: kPlain, justification: 'right});
+		:DrawShape(MakeRoundRect(10, 23, w - 10, 32, 8), {fillPattern: vfNone});
+		if total > 0 and at > 0 then
+			:DrawShape(MakeRoundRect(10, 23, 18 + (w - 28) * at div total, 32, 8), {fillPattern: vfBlack});
+		end,
+
+	// tap the bar to go to that place
+	viewClickScript: func(unit)
+		begin
+		local p := base.player, box := :GlobalBox(), w := base.wide;
+		local x := GetPoint(firstX, unit) - box.left, y := GetPoint(firstY, unit) - box.top;
+		if p.episode and p.total > 0 and y >= 18 and y < 36 then
+			AddDeferredSend(p, 'Seek, [p.total * Max(0, Min(x - 10, w - 20)) div (w - 20)]);
+		true;
+		end,
+});
+
+DefConst('kButton, {
+	_proto: protoTextButton,
+	place: 0, wide: 50,
+	viewSetupFormScript: func()
+		begin
+		self.viewBounds := RelBounds(place, base.high - 26, wide, 18);
+		inherited:?viewSetupFormScript();
+		end });
+
+DefConst('kPlayTemplate, {
+	_proto: kButton, preAllocatedContext: 'playButton,
+	text: "Play", place: 8, wide: 54,
+	buttonClickScript: func() if base.player.episode then base.player:Toggle() });
+
+DefConst('kBackTemplate, {
+	_proto: protoTextButton, preAllocatedContext: 'backButton,
+	viewFlags: vClickable,
+	text: "Back", viewBounds: {left: 6, top: 5, right: 48, bottom: 21},
+	buttonClickScript: func() base:Back() });
+
+DefConst('kFollowTemplate, {
+	_proto: protoTextButton, preAllocatedContext: 'followButton,
+	viewFlags: vClickable,
+	text: "Follow",
+	viewSetupFormScript: func() self.viewBounds := RelBounds(base.wide - 66, 5, 60, 16),
+	buttonClickScript: func() base:Follow() });
+
+DefConst('kInputTemplate, {
+	_proto: protoLabelInputLine, preAllocatedContext: 'input,
+	viewBounds: {left: 10, top: 12, right: 266, bottom: 38},
+	label: "Find", indent: 40 });
+
+DefConst('kSearchTemplate, {
+	_proto: protoFloatNGo,
+	preAllocatedContext: 'searchSlip,
+	viewFlags: vFloating + vClickable,
+	viewBounds: {left: 0, top: 60, right: 280, bottom: 140},
+	viewJustify: vjParentCenterH,
+	declareSelf: 'slip, input: nil,
+	stepAllocateContext: ['input, kInputTemplate],
+	stepChildren: [
+		kInputTemplate,
+		{	_proto: protoTextButton, text: "Search",
+			viewBounds: {left: 10, top: 52, right: 66, bottom: 68},
+			buttonClickScript: func() slip:Go() }
+	],
+	viewSetupDoneScript: func() SetKeyView(input.entryLine, 0),
+	Go: func()
+		begin
+		local words := Clone(input.entryLine.text);
+		TrimString(words);
+		if StrLen(words) = 0 then return nil;
+		:Close();
+		AddDeferredSend(base, 'Search, [words]);
+		end });
+
+// ---------------------------------------------------------------- the application
+
+{
+	viewClass: clView,
+	viewFlags: vApplication + vClickable,
+	declareSelf: 'base,
+	appSymbol: kSym,
+	viewFormat: vfFillWhite,
+	viewBounds: {left: 0, top: 0, right: 320, bottom: 434},
+	wide: 320, high: 434,
+	list: nil, bar: nil, playButton: nil, backButton: nil, followButton: nil, searchSlip: nil,
+	net: nil, player: nil, pages: nil, soup: nil, asking: nil,
+	stepAllocateContext: ['list, kListTemplate, 'bar, kBarTemplate, 'playButton, kPlayTemplate,
+		'backButton, kBackTemplate, 'followButton, kFollowTemplate, 'searchSlip, kSearchTemplate],
+
+	stepChildren: [
+		kListTemplate,
+		kBarTemplate,
+		kPlayTemplate,
+		{	_proto: kButton, text: "-30", place: 68, wide: 36,
+			buttonClickScript: func() base:Skip(-30) },
+		{	_proto: kButton, text: "+30", place: 110, wide: 36,
+			buttonClickScript: func() base:Skip(30) },
+		{	_proto: kButton, text: "Home", place: 166, wide: 44,
+			buttonClickScript: func() base:Home() },
+		{	_proto: kButton, text: "Search", place: 216, wide: 50,
+			buttonClickScript: func() base.searchSlip:Open() },
+		{	_proto: protoLargeCloseBox,
+			viewJustify: vjParentRightH + vjParentBottomV + vjCenterH + vjCenterV,
+			viewBounds: {left: -22, top: -26, right: -4, bottom: -8} },
+		kBackTemplate,
+		kFollowTemplate,
+		kSearchTemplate
+	],
+
+	viewSetupFormScript: func()
+		begin
+		local p := GetAppParams();
+		self.viewBounds := RelBounds(p.appAreaLeft, p.appAreaTop, p.appAreaWidth, p.appAreaHeight);
+		self.wide := p.appAreaWidth; self.high := p.appAreaHeight;
+		// the net outlives the closed application, until its last connection has ended
+		if not net then self.net := {_proto: kNetProto, _parent: self};
+		if not player then begin
+			self.player := {_proto: kPlayerProto, _parent: self, app: self, net: net};
+			self.soup := RegUnionSoup(kSym, kSoupDef);
+			self.pages := [:HomePage()];
+			// Keep the Newton awake while something plays. NTX: in a closure, app:Method()
+			// alone fails with -48807 (undefined variable); app has to be read as a value first
+			local app := self;
+			RegPowerOff(kSym, func(what, why) begin local a := app; a:PowerChange(what, why) end);
+		end;
+		end,
+
+	viewSetupDoneScript: func() AddDeferredSend(self, 'PageChanged, nil),
+
+	viewDrawScript: func()
+		begin
+		local page := :Page();
+		if not page then return nil;
+		:DrawShape(MakeText(StyledStrTruncate(Clone(page.title), wide - 128, kTitleFont), 54, 4, wide - 70, 22),
+			{font: kTitleFont, justification: 'center});
+		:DrawShape(MakeRect(0, 26, wide, 28), {fillPattern: vfBlack});
+		end,
+
+	viewQuitScript: func()
+		begin
+		UnRegPowerOff(kSym);
+		if player then player:Stop();
+		if net then net:Quit();
+		UnRegUnionSoup(kSoupName, kSym);
+		self.player := nil; self.pages := nil; self.soup := nil; self.asking := nil;
+		end,
+
+	ReorientToScreen: ROM_DefRotateFunc,
+
+	Busy: func() player and (player.state = 'playing or player.state = 'loading or player.state = 'waiting),
+	PowerChange: func(what, why)
+		begin
+		if what = 'okToPowerOff then return not (why = 'idle and :Busy());
+		if what = 'powerOff and player and :Busy() then player:PowerPause(why);
+		nil;		// go on powering off
+		end,
+
+	viewScrollDownScript: func()
+		begin
+		local page := :Page(), n := list:RowsShown();
+		if page.top + n < Length(page.rows) then begin page.top := page.top + n; list:Dirty(); end;
+		end,
+	viewScrollUpScript: func()
+		begin
+		local page := :Page();
+		if page.top > 0 then begin page.top := Max(0, page.top - list:RowsShown()); list:Dirty(); end;
+		end,
+
+	// ---- pages: {title, rows: [{title, sub, action, ...}], top, note, show}
+
+	Page: func() if pages and Length(pages) > 0 then pages[Length(pages) - 1] else nil,
+
+	// a hidden view may not exist yet, so ask before hiding it
+	ShowIf: func(view, on) if on then view:Open() else if Visible(view) then view:Close(),
+
+	PageChanged: func()
+		begin
+		local page := :Page();
+		:Dirty();
+		if not page then return nil;
+		:ShowIf(backButton, Length(pages) > 1);
+		if page.show then begin
+			SetValue(followButton, 'text, if :FindEntry('show, page.show.feed) then "Unfollow" else "Follow");
+		end;
+		:ShowIf(followButton, page.show);
+		list:Dirty();
+		end,
+
+	Go: func(page) begin AddArraySlot(pages, page); :PageChanged(); end,
+
+	Back: func()
+		if Length(pages) > 1 then begin
+			:StopAsking();
+			SetLength(pages, Length(pages) - 1);
+			if Length(pages) = 1 then pages[0] := :HomePage();
+			:PageChanged();
+		end,
+
+	Home: func()
+		begin
+		:StopAsking();
+		self.pages := [:HomePage()];
+		:PageChanged();
+		end,
+
+	StopAsking: func() begin if asking then net:Drop(asking); self.asking := nil; end,
+
+	HomePage: func()
+		begin
+		local rows := [];
+		local recent := :Entries('episode);
+		foreach e in recent do
+			if not e.finished and Length(rows) < 3 then
+				AddArraySlot(rows, {title: e.title, sub: "Continue at" && :Clock(e.position) & "  -  " & e.show, action: 'Resume, remove: true, data: e});
+		foreach e in :Entries('show) do
+			AddArraySlot(rows, {title: e.title, sub: nil, action: 'OpenShow, data: e});
+		AddArraySlot(rows, {title: "Topics", sub: "News, science, history...", action: 'OpenTopics});
+		{title: "NewtCasts", rows: rows, top: 0};
+		end,
+
+	Choose: func(row) Perform(self, row.action, [row]),
+
+	OpenTopics: func(row)
+		begin
+		local rows := [];
+		foreach t in kTopics do AddArraySlot(rows, {title: t, sub: nil, action: 'OpenTopic});
+		:Go({title: "Topics", rows: rows, top: 0});
+		end,
+
+	OpenTopic: func(row) :Search(row.title),
+
+	Search: func(words) :OpenList(words, "/newtonapp.php?a=search&q=" & :Escape(words), nil),
+
+	// Letters and digits as they are; the server's search ignores everything else
+	Escape: func(words)
+		begin
+		local out := "", c;
+		for i := 0 to StrLen(words) - 1 do begin
+			c := Ord(words[i]);
+			if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) then out := out & words[i]
+			else out := out & "+";
+		end;
+		out;
+		end,
+
+	Ask: func(page, path, what)
+		begin
+		:StopAsking();
+		page.note := "Loading...";
+		self.asking := net:Get(path, {owner: self, page: page, what: what,
+			Done: func(status, body) owner:Answered(page, what, status, body)});
+		end,
+
+	Answered: func(page, what, status, body)
+		begin
+		self.asking := nil;
+		if page <> :Page() then return nil;
+		page.note := nil;
+		if not status then page.note := "No connection to the server."
+		else if status <> 200 then page.note := :FirstLine(:BodyText(body))
+		else Perform(self, what, [page, :BodyText(body)]);
+		if Length(page.rows) = 0 and not page.note then page.note := "Nothing found.";
+		:PageChanged();
+		end,
+
+	OpenList: func(title, path, show)
+		begin
+		local page := {title: title, rows: [], top: 0, note: nil, show: show};
+		:Ask(page, path, 'FillShows);
+		:Go(page);
+		end,
+
+	FillShows: func(page, text)
+		foreach line in :Lines(text) do begin
+			local f := :Fields(line);
+			if Length(f) > 1 then
+				AddArraySlot(page.rows, {title: f[1], sub: if Length(f) > 2 then f[2] else nil, action: 'OpenShow,
+					data: {feed: f[0], title: f[1]}});
+		end,
+
+	OpenShow: func(row)
+		begin
+		local page := {title: row.data.title, rows: [], top: 0, note: nil, show: {feed: row.data.feed, title: row.data.title}};
+		:Ask(page, "/newtonapp.php?a=feed&f=" & row.data.feed, 'FillEpisodes);
+		:Go(page);
+		end,
+
+	FillEpisodes: func(page, text)
+		begin
+		local lines := :Lines(text);
+		local head := :Fields(lines[0]);
+		if Length(page.rows) > 0 and page.rows[Length(page.rows) - 1].action = 'MoreEpisodes then
+			SetLength(page.rows, Length(page.rows) - 1);
+		for i := 1 to Length(lines) - 1 do begin
+			local f := :Fields(lines[i]);
+			if Length(f) > 3 and StrLen(f[0]) > 0 then begin
+				local seconds := :Number(f[3]);
+				local known := :FindEntry('episode, f[0]);
+				local sub := f[2] & if seconds > 0 then "  -  " & NumberStr(Max(1, (seconds + 30) div 60)) && "min" else "";
+				if known then sub := sub & if known.finished then "  -  played" else "  -  stopped at" && :Clock(known.position);
+				AddArraySlot(page.rows, {title: f[1], sub: sub, action: 'PlayRow,
+					data: {audio: f[0], title: f[1], show: page.show.title, total: seconds}});
+			end;
+		end;
+		if :Number(head[1]) > 0 then
+			AddArraySlot(page.rows, {title: "Older episodes", sub: nil, action: 'MoreEpisodes, data: :Number(head[1])});
+		end,
+
+	MoreEpisodes: func(row)
+		if not asking then begin
+			row.title := "Loading...";
+			list:Dirty();
+			:Ask(:Page(), "/newtonapp.php?a=feed&f=" & :Page().show.feed & "&s=" & row.data, 'FillEpisodes);
+		end,
+
+	// ---- playing
+
+	PlayRow: func(row)
+		begin
+		local known := :FindEntry('episode, row.data.audio);
+		local e := Clone(row.data);
+		e.position := if known and not known.finished then known.position else 0;
+		player:Play(e);
+		end,
+
+	Resume: func(row)
+		player:Play({audio: row.data.audio, title: row.data.title, show: row.data.show, total: row.data.total, position: row.data.position}),
+
+	// Take an episode off the home page. The place where it stopped goes with it
+	AskRemove: func(row)
+		begin
+		local app := self;
+		AsyncConfirm("Remove \u201C\u" & row.title & "\u201D\u from the list? Your place in it will be forgotten.", 'okCancel,
+			func(yes) if yes then begin local a := app; a:RemoveEpisode(row.data.audio) end);	// see RegPowerOff
+		end,
+
+	RemoveEpisode: func(audio)
+		begin
+		if not player then return nil;		// closed meanwhile
+		if player.episode and StrEqual(player.episode.audio, audio) then begin
+			player:Stop();
+			player.episode := nil;		// or it would be saved again
+			bar:Dirty();
+		end;
+		local e := :FindEntry('episode, audio);
+		if e then EntryRemoveFromSoupXmit(e, kSym);
+		if Length(pages) = 1 then begin
+			pages[0] := :HomePage();
+			:PageChanged();
+		end;
+		end,
+
+	Skip: func(seconds) if player.episode and player.state <> 'failed then player:Seek(player:Position() + seconds),
+
+	PlayerChanged: func()
+		begin
+		if not Visible(self) or not player then return nil;
+		local s := player.state;
+		local text := if s = 'playing then "Pause" else if s = 'loading or s = 'waiting then "Stop" else "Play";
+		if not StrEqual(playButton.text, text) then SetValue(playButton, 'text, text);
+		bar:Dirty();
+		// the home page shows where you stopped
+		if Length(pages) = 1 and (s = 'paused or s = 'stopped) then begin
+			pages[0] := :HomePage();
+			list:Dirty();
+		end;
+		end,
+
+	// ---- the soup: {type: 'show, key: feed, feed, title} and
+	//      {type: 'episode, key: audio, audio, title, show, position, total, finished, when}
+
+	Entries: func(type)
+		begin
+		local found := [];
+		local cursor := soup:Query({validTest: func(e) e.type = type});
+		local e := cursor:Entry();
+		while e do begin AddArraySlot(found, e); e := cursor:Next(); end;
+		if type = 'episode then Sort(found, '|>|, 'when) else Sort(found, '|str<|, 'title);
+		found;
+		end,
+
+	FindEntry: func(type, key)
+		begin
+		local found := nil;
+		foreach e in :Entries(type) do if StrEqual(e.key, key) then found := e;
+		found;
+		end,
+
+	Follow: func()
+		begin
+		local show := :Page().show;
+		local e := :FindEntry('show, show.feed);
+		if e then EntryRemoveFromSoupXmit(e, kSym)
+		else soup:AddToDefaultStoreXmit({type: 'show, key: show.feed, feed: show.feed, title: show.title}, kSym);
+		:PageChanged();
+		end,
+
+	SaveEpisode: func(ep)
+		begin
+		local e := :FindEntry('episode, ep.audio);
+		local new := not e;
+		if new then e := {type: 'episode, key: ep.audio, audio: ep.audio, title: ep.title, show: ep.show};
+		e.position := ep.position;
+		e.total := ep.total;
+		e.finished := ep.finished;
+		e.when := Time();
+		if new then soup:AddToDefaultStoreXmit(e, kSym) else EntryChangeXmit(e, kSym);
+		end,
+
+	// ---- text from the server
+
+	BodyText: func(body)
+		begin
+		local b := MakeBinary(Length(body) + 1, 'binary);
+		BinaryMunger(b, 0, Length(body), body, 0, nil);
+		ExtractCString(b, 0);
+		end,
+
+	FirstLine: func(text) begin local at := StrPos(text, "\u000A\u", 0); if at then SubStr(text, 0, at) else text; end,
+
+	Split: func(text, mark)
+		begin
+		local parts := [], start := 0, at;
+		while at := StrPos(text, mark, start) do begin
+			AddArraySlot(parts, SubStr(text, start, at - start));
+			start := at + 1;
+		end;
+		AddArraySlot(parts, SubStr(text, start, StrLen(text) - start));
+		parts;
+		end,
+
+	Fields: func(line) :Split(line, "\u0009\u"),
+
+	Lines: func(text)
+		begin
+		local all := [];
+		foreach line in :Split(text, "\u000A\u") do if StrLen(line) > 0 then AddArraySlot(all, line);
+		all;
+		end,
+
+	Number: func(text) begin local n := StringToNumber(text); if n then Floor(n) else 0; end,
+
+	Clock: func(s)
+		begin
+		if not s then s := 0;
+		local two := func(n) if n < 10 then "0" & n else "" & n;
+		local m := s div 60;
+		if m >= 60 then (m div 60) & ":" & call two with (m mod 60) & ":" & call two with (s mod 60)
+		else m & ":" & call two with (s mod 60);
+		end,
+}

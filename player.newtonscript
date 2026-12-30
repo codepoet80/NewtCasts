@@ -1,0 +1,326 @@
+// The player: fetches an episode in pieces of a few seconds and queues them on a sound
+// channel, a few pieces ahead. The sound is IMA ADPCM, which Newton OS 2.1 decodes itself.
+//
+// state: 'stopped, 'loading (the server gets it ready, or the first pieces are on their
+// way), 'playing, 'paused, 'waiting (the network was too slow) or 'failed
+
+DefConst('kSecond, 5712);		// bytes, as in newtonapp.php
+// These are seconds
+DefConst('kPiece, 5);			// queued as one sound
+DefConst('kChunk, 2);			// a request, at most: a piece is filled by several
+DefConst('kMost, 25);			// queued at most: about 140 KB, what the heap has room for
+DefConst('kBefore, 10);			// queued before it starts
+DefConst('kAgain, 25);			// queued before it goes on after running dry
+
+DefConst('kSoundFrame, {
+	sndFrameType: 'codec, codecName: "TIMACodec", bufferSize: 12800, bufferCount: 4,
+	compressionType: kSampleLinear, dataType: k16Bit, samplingRate: 10752,
+	samples: nil, player: nil, run: nil, seconds: 0,
+	callback: func(state, result) AddDeferredSend(player, 'PieceDone, [run, seconds]) });
+
+DefConst('kPlayerProto, {
+	state: 'stopped, episode: nil, message: nil, channel: nil, request: nil,
+	id: nil, ready: 0, total: 0, serverDone: nil,
+	base: 0,			// the second where the piece that is playing starts
+	next: 0,			// the second to fetch next
+	queued: 0, began: nil,		// Ticks() when the piece that is playing started
+	pausedAt: nil, run: 0, started: nil, saved: 0, misses: 0,
+	piece: nil, pieceSize: 0, filled: 0,	// the piece being filled, its seconds, and how many are there
+	length: 2, good: 0,		// seconds to ask for: 1 after a failure, until some have gone well
+	lost: 0, busy: 0,		// failures since Play: no answer, and refused by the server
+	dry: nil,			// it has run dry: queue more before going on
+	fetching: nil,			// the request is for sound
+	asked: 0, speed: nil,		// bytes per second of the last piece, connecting included
+
+	// Play an episode {audio, title, show, position, total} from where it was left
+	Play: func(e)
+		begin
+		:Stop();
+		self.episode := e;
+		self.id := nil; self.ready := 0; self.serverDone := nil;
+		self.total := if e.total then e.total else 0;
+		self.misses := 0; self.length := kChunk; self.dry := nil; self.lost := 0; self.busy := 0;
+		local from := if e.position then e.position else 0;
+		if total > 0 and from >= total - 5 then from := 0;
+		:StartAt(from);
+		end,
+
+	StartAt: func(second)
+		begin
+		self.run := run + 1;		// answers and callbacks of an older run don't count
+		:Silence();
+		self.base := second; self.next := second; self.queued := 0;
+		self.began := nil; self.pausedAt := nil; self.started := nil;
+		self.piece := nil; self.filled := 0; self.misses := 0;
+		:SetState('loading, "Connecting...");
+		if id and ready > next then :Fetch() else :Prepare();
+		end,
+
+	Position: func()
+		begin
+		local p := base;
+		if pausedAt then p := pausedAt
+		else if began then p := base + Min((Ticks() - began) div 60, kPiece);
+		if total > 0 then Min(p, total) else p;
+		end,
+
+	Seek: func(second)
+		if episode then begin
+			if total > 0 then second := Min(second, total - 2);
+			second := Max(0, second);
+			// the server may still be converting: go as far as it has got
+			if not serverDone and id and second >= ready then second := Max(0, ready - 2 * kPiece);
+			:StartAt(second);
+		end,
+
+	Toggle: func()
+		begin
+		if state = 'playing then :Pause()
+		else if state = 'paused then :StartAt(:Position())
+		else if state = 'loading or state = 'waiting then :Stop()
+		else if episode then begin
+			local e := episode;
+			:Play(e);
+		end;
+		end,
+
+	Pause: func()
+		begin
+		local p := :Position();
+		self.run := run + 1;
+		:Silence();
+		self.pausedAt := p;
+		self.base := p;
+		:Remember();
+		:SetState('paused, nil);
+		end,
+
+	// The Newton says it is powering off. Sometimes it then stays on: go on playing, unless
+	// it was the power switch. After a real sleep the clock has moved on, and it stays paused
+	PowerPause: func(why)
+		begin
+		:Pause();
+		:SetState('paused, "Paused at" && app:Clock(pausedAt) && "(power off:" && why & ")");
+		if why <> 'user then AddDelayedSend(self, 'StillOn, [run, TimeInSeconds()], 4000);
+		end,
+	StillOn: func(mine, then1)
+		if mine = run and state = 'paused and TimeInSeconds() - then1 < 15 then :StartAt(:Position()),
+
+	// Called every few seconds. The network software should report every failure, but a
+	// request it forgets would leave the player waiting for ever
+	Watch: func()
+		if request then begin
+			if not net.link or not net.address then self.asked := Ticks()	// still connecting
+			else if Ticks() - asked > (if fetching then 1800 else 7200) then begin
+				net:Drop(request);
+				self.request := nil;
+				if fetching then :Missed(nil) else :Fail("No answer from the server");
+			end;
+		end,
+
+	Stop: func()
+		begin
+		if state = 'stopped then return nil;
+		local p := :Position();
+		self.run := run + 1;
+		:Silence();
+		self.pausedAt := p;
+		self.base := p;
+		if episode then :Remember();
+		:SetState('stopped, nil);
+		end,
+
+	Silence: func()
+		begin
+		if request then net:Drop(request);
+		self.request := nil;
+		local c := channel;
+		self.channel := nil;
+		if c then begin
+			try c:Stop() onexception |evt.ex| do nil;
+			try c:Close() onexception |evt.ex| do nil;
+		end;
+		end,
+
+	SetState: func(s, text)
+		begin
+		self.state := s;
+		self.message := text;
+		app:PlayerChanged();
+		end,
+
+	Fail: func(text)
+		begin
+		local p := :Position();
+		self.run := run + 1;
+		:Silence();
+		self.pausedAt := p;
+		if episode then :Remember();
+		:SetState('failed, text);
+		end,
+
+	Remember: func()
+		begin
+		episode.position := :Position();
+		if total > 0 then episode.total := total;
+		self.saved := Ticks();
+		app:SaveEpisode(episode);
+		end,
+
+	// ---- the server gets the episode ready
+
+	Prepare: func()
+		if not request then begin
+			self.asked := Ticks(); self.fetching := nil;
+			self.request := net:Get("/newtonapp.php?a=play&u=" & episode.audio,
+				{owner: self, mine: run, Done: func(status, body) owner:Prepared(mine, status, body)});
+		end,
+
+	Prepared: func(mine, status, body)
+		begin
+		if mine <> run then return nil;
+		self.request := nil;
+		if not status then return :Fail("No connection to the server");
+		local f := app:Fields(app:FirstLine(app:BodyText(body)));
+		if status <> 200 or Length(f) < 4 then return :Fail(f[0]);
+		if StrEqual(f[0], "failed") then
+			return :Fail(if Length(f) > 4 and StrLen(f[4]) > 0 then f[4] else "The server can't play this");
+		self.id := f[1];
+		self.ready := app:Number(f[2]);
+		self.serverDone := StrEqual(f[0], "ready");
+		if app:Number(f[3]) > 0 then self.total := app:Number(f[3]);
+		if next < ready and (serverDone or ready - next >= kBefore) then :Fetch()
+		else if serverDone then begin
+			if base >= ready and base > 0 and queued = 0 then :StartAt(0) else if queued = 0 then :Finished();
+		end
+		else begin
+			if not began then :SetState(state, if ready > 0 then "Converting..." else "The server is getting it...");
+			AddDelayedSend(self, 'PrepareAgain, [run], 2000);
+		end;
+		end,
+
+	PrepareAgain: func(mine) if mine = run then :Prepare(),
+
+	// ---- pieces of sound
+
+	Full: func() next - base + kPiece > kMost,
+
+	Fetch: func()
+		begin
+		if request then return nil;
+		if not piece then begin
+			if next >= ready then return if serverDone then nil else :Prepare();
+			if :Full() then return nil;
+			if ready - next < kPiece and not serverDone then return :Prepare();
+			self.pieceSize := Min(kPiece, ready - next);
+			self.filled := 0;
+			// one byte more, for the line feed at the end of each answer
+			try self.piece := MakeBinary(pieceSize * kSecond + 1, 'samples)
+			onexception |evt.ex.outofmem| do nil;
+			if not piece then		// PieceDone tries again
+				return if queued = 0 then :Fail("Not enough memory") else if not began then :StartSound();
+		end;
+		if not began and queued = 0 and filled = 0 and misses = 0 then :SetState(state, "Loading...");
+		self.asked := Ticks(); self.fetching := true;
+		local seconds := Min(length, pieceSize - filled);
+		self.request := net:Get("/newtonapp.php?a=audio&i=" & id & "&s=" & (next + filled) & "&l=" & seconds,
+			{owner: self, mine: run, tries: 1, keep: true, into: piece, at: filled * kSecond, seconds: seconds,
+			Done: func(status, body) owner:GotChunk(mine, status, body, seconds)});
+		end,
+
+	Needed: func() if dry then kAgain else kBefore,
+	SpeedText: func(bytes) bytes div 1024 & "." & (bytes mod 1024) * 10 div 1024 && "KB/s",
+
+	GotChunk: func(mine, status, body, seconds)
+		begin
+		if mine <> run then return nil;
+		self.request := nil;
+		if status = 404 and misses < 3 then begin		// no longer in the server's cache
+			self.misses := misses + 1;
+			self.id := nil; self.ready := 0; self.serverDone := nil; self.piece := nil; self.filled := 0;
+			return :Prepare();
+		end;
+		if status <> 200 or not body or body <> piece then return :Missed(status);
+		self.misses := 0;
+		self.good := good + 1;
+		if good >= 5 then self.length := kChunk;
+		self.speed := seconds * kSecond * 60 div Max(1, Ticks() - asked);
+		self.filled := filled + seconds;
+		if filled >= pieceSize then :Queue();
+		if not began then begin
+			if queued > 0 and (next - base >= :Needed() or :Full() or (serverDone and next >= ready)) then :StartSound()
+			// not while it plays: every bit of work then can make the sound stutter
+			else :SetState(state, "Loading:" && (next - base + filled) && "of" && :Needed() && "seconds," && :SpeedText(speed));
+		end;
+		:Fetch();
+		end,
+
+	// A request failed: status is nil when there was no answer. While there is any sound
+	// left to play, it goes on trying
+	Missed: func(status)
+		begin
+		self.misses := misses + 1;
+		if status then self.busy := busy + 1 else self.lost := lost + 1;
+		self.speed := 0;
+		self.length := 1; self.good := 0;
+		if not began then begin
+			if queued > 0 and misses >= 3 then :StartSound()
+			else if misses > 10 then
+				return :Fail(if status then "The server refuses (" & status & ")" else "The network keeps stopping")
+			else :SetState(state, (if status then "Server busy (" & status & ")" else "No answer") & ", trying again (" & misses & ")");
+		end;
+		AddDelayedSend(self, 'FetchAgain, [run], if status then 2000 else 500);
+		end,
+
+	// The piece is complete
+	Queue: func()
+		begin
+		if not channel then begin
+			self.channel := {_proto: protoSoundChannel, direction: 'play};
+			channel:Open();
+		end;
+		local s := Clone(kSoundFrame);
+		s.samples := piece; s.player := self; s.run := run; s.seconds := pieceSize;
+		self.piece := nil; self.filled := 0;
+		channel:Schedule(s);
+		self.queued := queued + 1;
+		self.next := next + pieceSize;
+		end,
+
+	StartSound: func()
+		begin
+		channel:Start(true);
+		self.began := Ticks();
+		if not started then self.saved := Ticks();
+		self.started := true;
+		:SetState('playing, nil);
+		end,
+
+	FetchAgain: func(mine) if mine = run then :Fetch(),
+
+	PieceDone: func(mine, seconds)
+		begin
+		if mine <> run then return nil;
+		self.queued := queued - 1;
+		self.base := base + seconds;
+		if queued > 0 then self.began := Ticks()
+		else begin
+			self.began := nil;
+			self.dry := true;
+			if serverDone and base >= ready then return :Finished();
+			:SetState('waiting, "Waiting for the network...");
+		end;
+		if Ticks() - saved > 3600 then :Remember();
+		:Fetch();
+		end,
+
+	Finished: func()
+		begin
+		self.run := run + 1;
+		:Silence();
+		self.began := nil; self.pausedAt := 0; self.base := 0;
+		episode.finished := true;
+		:Remember();
+		:SetState('stopped, "The end");
+		end,
+});

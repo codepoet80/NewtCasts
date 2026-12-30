@@ -1,0 +1,5 @@
+// Where the server is. For testing with a server on the Mac, build with
+// kHostAddress = [127, 0, 0, 1] and another port; nil looks the name up.
+DefConst('kHost, "podcasts.webosarchive.org");
+DefConst('kPort, 80);
+DefConst('kHostAddress, nil);
